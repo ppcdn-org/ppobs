@@ -457,12 +457,17 @@ void OutputManager::createOutputs() {
         }
 
         std::string outputName = "mp_" + slot.level;
-        // Use the audio-less output type when no AAC encoder is available so
-        // libobs' audio_valid() check doesn't reject the start.
-        slot.output = createSRTOutput(outputName, slot.srtURL, slot.audioEncoder == nullptr);
+        const bool useRtmp = (config_.protocol == "rtmp");
+        if (useRtmp) {
+            slot.output = createRTMPOutput(outputName, slot.srtURL);
+        } else {
+            // Use the audio-less output type when no AAC encoder is available
+            // so libobs' audio_valid() check doesn't reject the start.
+            slot.output = createSRTOutput(outputName, slot.srtURL, slot.audioEncoder == nullptr);
+        }
         if (!slot.output) {
-            MP_LOG(LOG_ERROR, "[obs-multipusher] failed to create SRT output for %s",
-                   slot.level.c_str());
+            MP_LOG(LOG_ERROR, "[obs-multipusher] failed to create %s output for %s",
+                   useRtmp ? "RTMP" : "SRT", slot.level.c_str());
             continue;
         }
 
@@ -510,8 +515,8 @@ void OutputManager::createOutputs() {
         obs_output_set_reconnect_settings(slot.output, 100000,
                                           std::max(1, config_.publish.reconnectMinSeconds));
 
-        MP_LOG(LOG_INFO, "[obs-multipusher] created SRT output: %s → %dx%d → %s",
-               slot.level.c_str(), width, height,
+        MP_LOG(LOG_INFO, "[obs-multipusher] created %s output: %s → %dx%d → %s",
+               useRtmp ? "RTMP" : "SRT", slot.level.c_str(), width, height,
                Utils::MaskTxSecret(slot.srtURL).c_str());
     }
 }
@@ -566,6 +571,57 @@ obs_output_t* OutputManager::createSRTOutput(const std::string& name,
         return output;
     }
     return nullptr;
+}
+
+obs_output_t* OutputManager::createRTMPOutput(const std::string& name,
+                                              const std::string& rtmpURL) {
+    // Split "rtmp://host:port/app/stream?query" into the rtmp_custom
+    // service's "server" (rtmp://host:port/app) and "key" (stream?query).
+    const size_t queryPos = rtmpURL.find('?');
+    const std::string base =
+        queryPos == std::string::npos ? rtmpURL : rtmpURL.substr(0, queryPos);
+    const std::string query =
+        queryPos == std::string::npos ? std::string() : rtmpURL.substr(queryPos);
+
+    std::string server = base;
+    std::string key = query;
+    const size_t schemePos = base.find("://");
+    const size_t hostEnd = schemePos == std::string::npos ? 0 : schemePos + 3;
+    const size_t lastSlash = base.rfind('/');
+    if (lastSlash != std::string::npos && lastSlash > hostEnd) {
+        server = base.substr(0, lastSlash);
+        key = base.substr(lastSlash + 1) + query;
+    }
+
+    obs_data_t* svcSettings = obs_data_create();
+    obs_data_set_string(svcSettings, "server", server.c_str());
+    obs_data_set_string(svcSettings, "key", key.c_str());
+    obs_data_set_bool(svcSettings, "use_auth", false);
+    obs_data_set_bool(svcSettings, "bwtest", false);
+    obs_service_t* service =
+        obs_service_create("rtmp_custom", ("mp_rtmp_svc_" + name).c_str(), svcSettings, nullptr);
+    obs_data_release(svcSettings);
+    if (!service) {
+        MP_LOG(LOG_ERROR, "[obs-multipusher] failed to create RTMP service for %s", name.c_str());
+        return nullptr;
+    }
+
+    obs_data_t* outputSettings = obs_data_create();
+    obs_output_t* output = obs_output_create("rtmp_output", name.c_str(), outputSettings, nullptr);
+    obs_data_release(outputSettings);
+    if (!output) {
+        obs_service_release(service);
+        MP_LOG(LOG_ERROR,
+               "[obs-multipusher] rtmp_output not available (obs-outputs plugin missing?)");
+        return nullptr;
+    }
+
+    obs_output_set_service(output, service);
+    obs_service_release(service);
+
+    MP_LOG(LOG_INFO, "[obs-multipusher] using output type: rtmp_output (server=%s)",
+           server.c_str());
+    return output;
 }
 
 // ── Cleanup ─────────────────────────────────────────────────────

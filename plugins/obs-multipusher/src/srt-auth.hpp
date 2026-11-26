@@ -40,6 +40,16 @@ std::string BuildSRTURL(const std::string& host, int port,
                         const std::string& app, const std::string& streamKey,
                         int tokenDays = TX_PUBLISH_TOKEN_DAYS);
 
+/// Build a complete Tencent RTMP publish URL.
+///
+/// Result format:
+///   rtmp://{host}:{port}/{app}/{streamKey}?txSecret={secret}&txTime={txTime}
+/// Reuses the same host/app/stream key and txSecret/txTime scheme as the SRT
+/// URL; only the transport (and default port) differs.
+std::string BuildRTMPURL(const std::string& host, int port,
+                         const std::string& app, const std::string& streamKey,
+                         int tokenDays = TX_PUBLISH_TOKEN_DAYS);
+
 /// Extract the stream key from an SRT URL "r=" parameter value.
 std::string ExtractStreamKey(const std::string& rValue);
 

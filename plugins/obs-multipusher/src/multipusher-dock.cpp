@@ -126,9 +126,13 @@ void MultipusherDock::buildUI() {
     // Input / Site / Stream / bitrate+ / Start Pub row
     auto* row = new QHBoxLayout();
 
-    enableCheck_ = new QCheckBox("Enabled");
-    enableCheck_->setToolTip("Activate multipusher (persisted as \"enabled\" in pusher.local.json)");
-    row->addWidget(enableCheck_);
+    row->addWidget(new QLabel("Protocol:"));
+    protocolCombo_ = new QComboBox();
+    protocolCombo_->addItem("SRT", "srt");
+    protocolCombo_->addItem("RTMP", "rtmp");
+    protocolCombo_->setMinimumWidth(90);
+    protocolCombo_->setToolTip("Push transport (persisted as \"protocol\" in pusher.local.json)");
+    row->addWidget(protocolCombo_);
 
     row->addSpacing(12);
     row->addWidget(new QLabel("Input:"));
@@ -195,8 +199,8 @@ void MultipusherDock::buildUI() {
             this, &MultipusherDock::onPubButtonClicked);
     connect(intervalButton_, &QPushButton::clicked,
             this, &MultipusherDock::onIntervalButtonClicked);
-    connect(enableCheck_, &QCheckBox::toggled,
-            this, &MultipusherDock::onEnableToggled);
+    connect(protocolCombo_, QOverload<int>::of(&QComboBox::activated),
+            this, &MultipusherDock::onProtocolChanged);
 
     // Stream table
     buildStreamTable();
@@ -299,10 +303,11 @@ void MultipusherDock::applyConfigToUI() {
     inputCombo_->setCurrentIndex(inputIdx >= 0 ? inputIdx : 0);
     inputCombo_->blockSignals(false);
 
-    if (enableCheck_) {
-        enableCheck_->blockSignals(true);
-        enableCheck_->setChecked(cfg.enabled);
-        enableCheck_->blockSignals(false);
+    if (protocolCombo_) {
+        protocolCombo_->blockSignals(true);
+        int protoIdx = protocolCombo_->findData(QSTRING(cfg.protocol));
+        protocolCombo_->setCurrentIndex(protoIdx >= 0 ? protoIdx : 0);
+        protocolCombo_->blockSignals(false);
     }
 
     loadIntervalToUI();
@@ -558,23 +563,19 @@ void MultipusherDock::onIntervalButtonClicked() {
     updateButtons();
 }
 
-void MultipusherDock::onEnableToggled(bool checked) {
-    if (!ctx()) return;
+void MultipusherDock::onProtocolChanged(int) {
+    if (!ctx() || !protocolCombo_) return;
+    const std::string proto = TO_STD(protocolCombo_->currentData().toString());
     auto& cfg = ctx()->config.GetMutable();
-    if (cfg.enabled == checked) return;
+    if (cfg.protocol == proto) return;
 
-    cfg.enabled = checked;
+    cfg.protocol = proto;
+    ctx()->ladder.LoadFromConfig(cfg);
     ctx()->config.Save(ctx()->config.Path());
-    MP_LOG(LOG_INFO, "[obs-multipusher] enabled=%d (saved to config)", checked ? 1 : 0);
-
-    if (!checked) {
-        if (intervalMode_) intervalMode_ = false;
-        if (ctx()->publishing) ctx()->StopPublishing();
-        appendLog("Disabled; set \"enabled\": true in pusher.local.json to re-enable");
-    } else {
-        appendLog("Enabled");
-    }
-    updateButtons();
+    MP_LOG(LOG_INFO, "[obs-multipusher] protocol changed to %s (saved to config)", proto.c_str());
+    if (ctx()->publishing)
+        appendLog("Protocol changed; restart publishing to apply");
+    refreshStreamTable();
 }
 
 // Keep the two mutually-exclusive publish buttons and the interval editor in
@@ -601,22 +602,13 @@ void MultipusherDock::updateButtons() {
         "QPushButton:hover { background:#e55; }";
 
     bool pub = ctx()->publishing;
-    bool enabled = ctx()->config.Get().enabled;
 
-    // 0 = idle, 1 = manual publishing, 2 = interval mode, 3 = disabled.
-    int state = !enabled ? 3 : (intervalMode_ ? 2 : (pub ? 1 : 0));
+    // 0 = idle, 1 = manual publishing, 2 = interval mode.
+    int state = intervalMode_ ? 2 : (pub ? 1 : 0);
     if (state == lastButtonState_) return;
     lastButtonState_ = state;
 
-    if (!enabled) {
-        if (pubButton_->text() != kStartPub) pubButton_->setText(kStartPub);
-        pubButton_->setStyleSheet(kGreenPub);
-        pubButton_->setEnabled(false);
-
-        if (intervalButton_->text() != kStartInterval) intervalButton_->setText(kStartInterval);
-        intervalButton_->setStyleSheet(kBlueInterval);
-        intervalButton_->setEnabled(false);
-    } else if (intervalMode_) {
+    if (intervalMode_) {
         // Interval mode owns publishing: manual Start Pub disabled, keeps
         // its "Start Pub" label (it's not the thing that stops interval mode).
         if (pubButton_->text() != kStartPub) pubButton_->setText(kStartPub);
@@ -647,10 +639,10 @@ void MultipusherDock::updateButtons() {
     }
 
     // The interval editor is locked while interval mode is running.
-    bool editEnabled = enabled && !intervalMode_;
+    bool editEnabled = !intervalMode_;
     if (intervalStart_) intervalStart_->setEnabled(editEnabled);
     if (intervalEnd_) intervalEnd_->setEnabled(editEnabled);
     for (auto* c : intervalDays_)
         if (c) c->setEnabled(editEnabled);
-    if (qualitySpin_) qualitySpin_->setEnabled(enabled && !pub && !intervalMode_);
+    if (qualitySpin_) qualitySpin_->setEnabled(!pub && !intervalMode_);
 }

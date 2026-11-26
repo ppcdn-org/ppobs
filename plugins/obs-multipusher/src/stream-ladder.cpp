@@ -60,9 +60,9 @@ void StreamLadder::LoadFromConfig(const MultipusherConfig& cfg) {
 
     // Initialize output statuses
     outputs_.clear();
-    MP_LOG(LOG_INFO, "[obs-multipusher] building SRT URLs: site=%s host=%s:%d app=%s",
-           cfg_.siteName.c_str(), cfg_.tencentSrt.host.c_str(),
-           cfg_.tencentSrt.port, cfg_.tencentSrt.app.c_str());
+    MP_LOG(LOG_INFO, "[obs-multipusher] building %s URLs: site=%s host=%s:%d app=%s",
+           cfg_.protocol == "rtmp" ? "RTMP" : "SRT", cfg_.siteName.c_str(),
+           cfg_.tencentSrt.host.c_str(), cfg_.tencentSrt.port, cfg_.tencentSrt.app.c_str());
 
     for (auto& s : cfg_.streams) {
         OutputStatus os;
@@ -87,14 +87,26 @@ void StreamLadder::LoadFromConfig(const MultipusherConfig& cfg) {
             os.bitrate    = s.videoBitrate;
         }
 
-        // Build SRT URL
-        os.srtURL = SrtAuth::BuildSRTURL(
-            cfg_.tencentSrt.host,
-            cfg_.tencentSrt.port,
-            cfg_.tencentSrt.app,
-            os.streamName,
-            cfg_.tencentSrt.tokenDays
-        );
+        // Build the publish URL for the selected transport. RTMP reuses the
+        // same Tencent host/app/stream/token scheme but the standard RTMP
+        // port (1935) instead of the SRT port.
+        if (cfg_.protocol == "rtmp") {
+            os.srtURL = SrtAuth::BuildRTMPURL(
+                cfg_.tencentSrt.host,
+                1935,
+                cfg_.tencentSrt.app,
+                os.streamName,
+                cfg_.tencentSrt.tokenDays
+            );
+        } else {
+            os.srtURL = SrtAuth::BuildSRTURL(
+                cfg_.tencentSrt.host,
+                cfg_.tencentSrt.port,
+                cfg_.tencentSrt.app,
+                os.streamName,
+                cfg_.tencentSrt.tokenDays
+            );
+        }
 
         if (os.srtURL.empty()) {
             os.status = "Error: missing TX_KEY";

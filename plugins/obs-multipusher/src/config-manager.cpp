@@ -107,6 +107,11 @@ bool ConfigManager::Load(const std::string& path) {
     // enabled (opt-in; absent or false keeps the plugin idle)
     cfg_.enabled = obs_data_get_bool(data, "enabled");
 
+    // protocol ("srt" or "rtmp"; absent means the historical SRT behavior)
+    cfg_.protocol = obs_data_get_string(data, "protocol");
+    if (cfg_.protocol != "rtmp")
+        cfg_.protocol = "srt";
+
     // siteName
     cfg_.siteName = obs_data_get_string(data, "siteName");
 
@@ -223,6 +228,7 @@ bool ConfigManager::Save(const std::string& path) const {
     obs_data_t* data = obs_data_create();
 
     obs_data_set_bool(data, "enabled", cfg_.enabled);
+    obs_data_set_string(data, "protocol", cfg_.protocol.c_str());
     obs_data_set_string(data, "siteName", cfg_.siteName.c_str());
     obs_data_set_string(data, "backendURL", cfg_.backendURL.c_str());
 

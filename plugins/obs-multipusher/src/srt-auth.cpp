@@ -409,6 +409,30 @@ std::string BuildSRTURL(const std::string& host, int port,
     return std::string(url);
 }
 
+std::string BuildRTMPURL(const std::string& host, int port,
+                         const std::string& app, const std::string& streamKey,
+                         int tokenDays) {
+    // Trim leading/trailing '/' from app
+    std::string trimmedApp = app;
+    while (!trimmedApp.empty() && trimmedApp.front() == '/') trimmedApp.erase(0, 1);
+    while (!trimmedApp.empty() && trimmedApp.back() == '/') trimmedApp.pop_back();
+
+    std::string txTime, txSecret;
+    GenTxSecret(streamKey, tokenDays, txTime, txSecret);
+    if (txSecret.empty()) {
+        blog(LOG_ERROR, "[obs-multipusher] refusing to build RTMP URL for %s without a publish key",
+             streamKey.c_str());
+        return std::string();
+    }
+
+    char url[1024];
+    snprintf(url, sizeof(url),
+             "rtmp://%s:%d/%s/%s?txSecret=%s&txTime=%s",
+             host.c_str(), port, trimmedApp.c_str(), streamKey.c_str(),
+             txSecret.c_str(), txTime.c_str());
+    return std::string(url);
+}
+
 std::string ExtractStreamKey(const std::string& rValue) {
     auto pos = rValue.find('/');
     if (pos == std::string::npos)

@@ -79,6 +79,8 @@ private:
     obs_output_t*  createSRTOutput(const std::string& name,
                                     const std::string& srtURL,
                                     bool videoOnly);
+    obs_output_t*  createRTMPOutput(const std::string& name,
+                                    const std::string& rtmpURL);
 
     static void onOutputStart(void* data, calldata_t* cd);
     static void onOutputStop(void* data, calldata_t* cd);

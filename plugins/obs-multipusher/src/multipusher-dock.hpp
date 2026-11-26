@@ -37,7 +37,7 @@ private slots:
     void onStreamNameChanged(int index);
     void onPubButtonClicked();
     void onIntervalButtonClicked();
-    void onEnableToggled(bool checked);
+    void onProtocolChanged(int index);
 
 private:
     void buildUI();
@@ -57,7 +57,7 @@ private:
     bool intervalsActiveNow() const;
     void updateIntervalControl();
 
-    QCheckBox*    enableCheck_       = nullptr;
+    QComboBox*    protocolCombo_     = nullptr;
     QComboBox*    inputCombo_        = nullptr;
     QComboBox*    siteNameCombo_     = nullptr;
     QComboBox*    streamNameCombo_   = nullptr;
