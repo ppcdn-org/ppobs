@@ -407,7 +407,7 @@ static StreamConfig MakeStandardStream() {
 static StreamConfig MakeEconomicStream() {
     return {
         "economic", "{siteName}_economic", false,
-        "h264", "400k", "600k", 360, 640, 640, 360,
+        "h264", "400k", "300k", 360, 640, 640, 360,
         "aac", "128k"
     };
 }
@@ -497,7 +497,7 @@ void ConfigManager::NormalizeStreams() {
     economic.audioOnly = false;
     economic.videoCodec = "h264";
     if (economic.videoBitrate.empty()) economic.videoBitrate = "400k";
-    if (economic.videoMaxrate.empty()) economic.videoMaxrate = "600k";
+    if (economic.videoMaxrate.empty()) economic.videoMaxrate = "300k";
     if (economic.portraitWidth <= 0 || economic.portraitHeight <= 0 ||
         economic.landscapeWidth <= 0 || economic.landscapeHeight <= 0) {
         economic.portraitWidth = 360;

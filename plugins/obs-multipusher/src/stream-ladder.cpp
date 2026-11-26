@@ -45,8 +45,10 @@ void StreamLadder::LoadFromConfig(const MultipusherConfig& cfg) {
             w = s.landscapeWidth;
             h = s.landscapeHeight;
         }
-        if (w > 0 && h > 0 && std::max(w, h) <= 640)
+        if (w > 0 && h > 0 && std::max(w, h) <= 640) {
             s.videoBitrate = "186k";
+            s.videoMaxrate = "300k";
+        }
     }
 
     // Build active (non-audio-only) streams
