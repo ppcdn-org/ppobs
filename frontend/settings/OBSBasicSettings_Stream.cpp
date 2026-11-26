@@ -11,6 +11,7 @@
 #include <utility/PPCDNPublishEndpoint.hpp>
 #include <utility/platform.hpp>
 #include <utility/WHIPSimulcastEncoders.hpp>
+#include <push-stream-limits.hpp>
 
 #include <properties-view.hpp>
 #include <qt-wrappers.hpp>
@@ -665,6 +666,7 @@ void OBSBasicSettings::SaveStream1Settings()
 		std::string prefix = "WHIPSimulcastLayer" + std::to_string(i + 1);
 
 		bool followMain = row.followMain->isChecked();
+		const bool smallSpec = ppobs_push_limits::IsSmallSpec(row.width->value(), row.height->value());
 		auto oldFollowMain = config_get_bool(main->Config(), "Stream1", (prefix + "FollowMain").c_str());
 		auto oldWidth = config_get_int(main->Config(), "Stream1", (prefix + "Width").c_str());
 		auto oldHeight = config_get_int(main->Config(), "Stream1", (prefix + "Height").c_str());
@@ -703,18 +705,29 @@ void OBSBasicSettings::SaveStream1Settings()
 			config_set_int(main->Config(), "Stream1", (prefix + "Width").c_str(), row.width->value());
 			config_set_int(main->Config(), "Stream1", (prefix + "Height").c_str(), row.height->value());
 			config_set_int(main->Config(), "Stream1", (prefix + "BitrateKbps").c_str(),
-					row.bitrate->value());
+					smallSpec ? (int)ppobs_push_limits::kSmallSpecBitrateKbps
+						  : row.bitrate->value());
 		}
 
 		// Same auto/manual split for the HEVC bitrate: an auto value is
 		// recomputed from this row's H264 bitrate at runtime, so only
-		// manual values are written.
-		config_set_bool(main->Config(), "Stream1", (prefix + "HevcBitrateAuto").c_str(), hevcAuto);
-		if (hevcAuto) {
-			config_remove_value(main->Config(), "Stream1", (prefix + "HevcBitrateKbps").c_str());
-		} else {
+		// manual values are written. Small-spec tiers are pinned to 186
+		// kbps for HEVC too.
+		if (smallSpec) {
+			config_set_bool(main->Config(), "Stream1", (prefix + "HevcBitrateAuto").c_str(), false);
 			config_set_int(main->Config(), "Stream1", (prefix + "HevcBitrateKbps").c_str(),
-				       row.hevcBitrate->value());
+				       (int)ppobs_push_limits::kSmallSpecBitrateKbps);
+		} else {
+			config_set_bool(main->Config(), "Stream1", (prefix + "HevcBitrateAuto").c_str(),
+					hevcAuto);
+			if (hevcAuto) {
+				config_remove_value(main->Config(), "Stream1",
+						    (prefix + "HevcBitrateKbps").c_str());
+			} else {
+				config_set_int(main->Config(), "Stream1",
+					       (prefix + "HevcBitrateKbps").c_str(),
+					       row.hevcBitrate->value());
+			}
 		}
 	}
 
@@ -912,6 +925,17 @@ void OBSBasicSettings::RebuildWHIPSimulcastLayerRows()
 							       (prefix + "HevcBitrateKbps").c_str())
 					      : WHIPHevcLinkedBitrate(bitrate->value()));
 		hevcBitrate->setEnabled(hevcAutoCheck->isEnabled() && !hevcAuto);
+
+		// ppobs operator rule: small-spec tiers (long side <= 640, e.g.
+		// 640x360 / 360x640) are fixed at 186 kbps for both H264 and HEVC.
+		if (ppobs_push_limits::IsSmallSpec(width->value(), height->value())) {
+			bitrate->setValue(ppobs_push_limits::kSmallSpecBitrateKbps);
+			bitrate->setEnabled(false);
+			hevcAutoCheck->setChecked(false);
+			hevcAutoCheck->setEnabled(false);
+			hevcBitrate->setValue(ppobs_push_limits::kSmallSpecBitrateKbps);
+			hevcBitrate->setEnabled(false);
+		}
 		rowLayout->addWidget(hevcBitrate);
 
 		size_t layerIdx = whipSimulcastLayerRows.size();
@@ -932,6 +956,27 @@ void OBSBasicSettings::RebuildWHIPSimulcastLayerRows()
 			if (row.hevcAuto->isChecked())
 				row.hevcBitrate->setValue(WHIPHevcLinkedBitrate(value));
 		});
+
+		// Keep the small-spec 186 kbps lock in sync as the user edits the
+		// layer resolution (e.g. turning a 720p row into 360p).
+		auto smallSpecClamp = [this, layerIdx]() {
+			if (layerIdx >= whipSimulcastLayerRows.size())
+				return;
+			auto &r = whipSimulcastLayerRows[layerIdx];
+			const bool small =
+				ppobs_push_limits::IsSmallSpec(r.width->value(), r.height->value());
+			if (small) {
+				r.bitrate->setValue(ppobs_push_limits::kSmallSpecBitrateKbps);
+				r.hevcBitrate->setValue(ppobs_push_limits::kSmallSpecBitrateKbps);
+			}
+			r.bitrate->setEnabled(!small && !r.followMain->isChecked());
+			r.hevcAuto->setEnabled(!small && ui->whipHevcH264Multitrack->isChecked());
+			r.hevcBitrate->setEnabled(!small && ui->whipHevcH264Multitrack->isChecked() &&
+						  !r.hevcAuto->isChecked());
+		};
+		connect(width, &QSpinBox::valueChanged, this, [smallSpecClamp](int) { smallSpecClamp(); });
+		connect(height, &QSpinBox::valueChanged, this, [smallSpecClamp](int) { smallSpecClamp(); });
+
 		HookWidget(followMainCheck, &QCheckBox::toggled, &OBSBasicSettings::Stream1Changed);
 		HookWidget(width, &QSpinBox::valueChanged, &OBSBasicSettings::Stream1Changed);
 		HookWidget(height, &QSpinBox::valueChanged, &OBSBasicSettings::Stream1Changed);
@@ -984,6 +1029,11 @@ void OBSBasicSettings::RefreshWHIPSimulcastLayerDefault(size_t layerIdx)
 								      defaultWidth, defaultHeight));
 	if (row.hevcAuto->isChecked())
 		row.hevcBitrate->setValue(WHIPHevcLinkedBitrate(row.bitrate->value()));
+
+	if (ppobs_push_limits::IsSmallSpec(row.width->value(), row.height->value())) {
+		row.bitrate->setValue(ppobs_push_limits::kSmallSpecBitrateKbps);
+		row.hevcBitrate->setValue(ppobs_push_limits::kSmallSpecBitrateKbps);
+	}
 }
 
 // Refreshes every row still following the main output in place - unlike
@@ -1050,8 +1100,11 @@ void OBSBasicSettings::RefreshWHIPHevcBitrateDefaults()
 		ui->whipHevcBitrate->setValue(WHIPHevcLinkedBitrate(WHIPMainStreamBitrate()));
 
 	for (auto &row : whipSimulcastLayerRows) {
-		if (row.hevcAuto->isChecked())
+		if (ppobs_push_limits::IsSmallSpec(row.width->value(), row.height->value())) {
+			row.hevcBitrate->setValue(ppobs_push_limits::kSmallSpecBitrateKbps);
+		} else if (row.hevcAuto->isChecked()) {
 			row.hevcBitrate->setValue(WHIPHevcLinkedBitrate(row.bitrate->value()));
+		}
 	}
 }
 

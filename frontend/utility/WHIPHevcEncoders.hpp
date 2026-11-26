@@ -300,6 +300,12 @@ public:
 				if (hevcLayerBitrate > 0)
 					obs_data_set_int(layerSettings, "bitrate", hevcLayerBitrate);
 
+				// ppobs operator rule: small-spec tiers (H264 or HEVC)
+				// publish at 186 kbps.
+				if (ppobs_push_limits::IsSmallSpec(width, height))
+					obs_data_set_int(layerSettings, "bitrate",
+							 ppobs_push_limits::kSmallSpecBitrateKbps);
+
 				const int64_t layerBitrate = obs_data_get_int(layerSettings, "bitrate");
 				const int64_t mainMaxBitrate = obs_data_get_int(layerSettings, "max_bitrate");
 				if (mainMaxBitrate > 0 && h264Reference > 0) {
@@ -365,6 +371,9 @@ public:
 
 			if (hevcLayerBitrate > 0)
 				obs_data_set_int(layerSettings, "bitrate", hevcLayerBitrate);
+
+			if (ppobs_push_limits::IsSmallSpec(layerWidth, layerHeight))
+				obs_data_set_int(layerSettings, "bitrate", ppobs_push_limits::kSmallSpecBitrateKbps);
 
 			obs_encoder_update(hevcLayerEncoders[idx], layerSettings);
 			ForceEncoderNoBFrames(hevcLayerEncoders[idx]);

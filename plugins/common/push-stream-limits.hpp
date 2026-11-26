@@ -24,6 +24,18 @@ constexpr double kMaxFps = 60.0;
 constexpr double kMaxFpsAt2KAnd4K = 30.0;
 constexpr int64_t kMaxVideoBitrateKbps = 10000;
 
+// ppobs operator rule: small-spec simulcast tiers whose long side is <= 640px
+// (640x360 landscape, 360x640 portrait or smaller) publish at 186 kbps,
+// regardless of whether the layer uses H264 or HEVC. Other encoder
+// parameters are left untouched.
+constexpr uint32_t kSmallSpecLongSide = 640;
+constexpr int64_t kSmallSpecBitrateKbps = 186;
+
+inline bool IsSmallSpec(uint32_t width, uint32_t height)
+{
+    return width > 0 && height > 0 && std::max(width, height) <= kSmallSpecLongSide;
+}
+
 inline bool CheckEncoder(obs_encoder_t *encoder, std::string &error)
 {
 	if (!encoder)

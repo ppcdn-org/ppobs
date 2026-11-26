@@ -17,6 +17,7 @@
 #pragma once
 
 #include <utility/ForceNoBFrames.hpp>
+#include <push-stream-limits.hpp>
 
 #include <string>
 #include <algorithm>
@@ -65,6 +66,12 @@ struct WHIPSimulcastLayer {
 static inline int64_t WHIPSimulcastProportionalBitrate(int mainBitrate, uint32_t mainWidth, uint32_t mainHeight,
 							uint32_t layerWidth, uint32_t layerHeight)
 {
+	// ppobs operator rule: small-spec simulcast tiers always publish at
+	// 186 kbps regardless of the proportional value the main bitrate would
+	// otherwise produce.
+	if (ppobs_push_limits::IsSmallSpec(layerWidth, layerHeight))
+		return ppobs_push_limits::kSmallSpecBitrateKbps;
+
 	if (mainWidth == 0 || mainHeight == 0)
 		return mainBitrate > 0 ? mainBitrate : 1;
 
@@ -256,6 +263,15 @@ public:
 				}
 			}
 
+			// ppobs operator rule: force the small-spec tier to 186 kbps,
+			// overriding any custom per-layer value (and creating settings
+			// when this ladder was built without them, e.g. Simple output).
+			if (ppobs_push_limits::IsSmallSpec(width, height)) {
+				if (!layerSettings)
+					layerSettings = obs_data_create();
+				obs_data_set_int(layerSettings, "bitrate", ppobs_push_limits::kSmallSpecBitrateKbps);
+			}
+
 			auto whip_simulcast_encoder =
 				obs_video_encoder_create(encoderId, encoder_name.c_str(), layerSettings, nullptr);
 
@@ -296,22 +312,23 @@ public:
 			// order this loop walks forward through.
 			WHIPSimulcastLayer custom;
 			int slot = static_cast<int>(idx) + 1;
+			// This encoder's *current* scaled size (obs_encoder_get_width/
+			// height reflect whatever obs_encoder_set_scaled_size last set
+			// it to in Create() - Update() itself never changes it).
+			uint32_t layerWidth = obs_encoder_get_width(whipSimulcastEncoders[idx]);
+			uint32_t layerHeight = obs_encoder_get_height(whipSimulcastEncoders[idx]);
 			if (GetWHIPSimulcastLayerConfig(config, slot, &custom) && !custom.followMain) {
 				obs_data_set_int(layerSettings, "bitrate", custom.bitrateKbps);
 			} else {
-				// Same proportional-to-pixel-area formula as
-				// Create()'s fallback, using this encoder's
-				// *current* scaled size (obs_encoder_get_width/
-				// height reflect whatever
-				// obs_encoder_set_scaled_size last set it to in
-				// Create() - Update() itself never changes it).
-				uint32_t layerWidth = obs_encoder_get_width(whipSimulcastEncoders[idx]);
-				uint32_t layerHeight = obs_encoder_get_height(whipSimulcastEncoders[idx]);
 				obs_data_set_int(layerSettings, "bitrate",
 						  WHIPSimulcastProportionalBitrate(videoBitrate, outputWidth,
 										    outputHeight, layerWidth,
 										    layerHeight));
 			}
+
+			// ppobs operator rule: small-spec tiers stay at 186 kbps.
+			if (ppobs_push_limits::IsSmallSpec(layerWidth, layerHeight))
+				obs_data_set_int(layerSettings, "bitrate", ppobs_push_limits::kSmallSpecBitrateKbps);
 
 			obs_encoder_update(whipSimulcastEncoders[idx], layerSettings);
 			ForceEncoderNoBFrames(whipSimulcastEncoders[idx]);

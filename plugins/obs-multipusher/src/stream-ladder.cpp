@@ -31,6 +31,24 @@ void StreamLadder::LoadFromConfig(const MultipusherConfig& cfg) {
         }
     }
 
+    // ppobs operator rule: any small-spec rung (long side <= 640, e.g.
+    // 640x360 landscape or 360x640 portrait) publishes at 186 kbps. Applied
+    // to the effective ladder so both the dock's displayed bitrate and the
+    // encoders created from it use 186 kbps; every other parameter is left
+    // untouched.
+    for (auto& s : cfg_.streams) {
+        if (s.audioOnly)
+            continue;
+        int w = s.portraitWidth;
+        int h = s.portraitHeight;
+        if (cfg_.input.videoLayout == "landscape") {
+            w = s.landscapeWidth;
+            h = s.landscapeHeight;
+        }
+        if (w > 0 && h > 0 && std::max(w, h) <= 640)
+            s.videoBitrate = "186k";
+    }
+
     // Build active (non-audio-only) streams
     activeStreams_.clear();
     for (auto& s : cfg_.streams) {
