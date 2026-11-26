@@ -102,4 +102,8 @@ private:
 
     // Signal handlers (must outlive outputs)
     std::vector<signal_handler_t*> signalHandlers_;
+
+    // Services attached to outputs. obs_output_set_service() does NOT take a
+    // reference, so these must stay alive until the outputs are destroyed.
+    std::vector<obs_service_t*> ownedServices_;
 };

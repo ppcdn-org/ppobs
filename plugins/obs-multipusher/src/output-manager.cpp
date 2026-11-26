@@ -564,7 +564,12 @@ obs_output_t* OutputManager::createSRTOutput(const std::string& name,
             obs_service_t* svc = obs_service_create("rtmp_custom",
                 ("mp_svc_" + name).c_str(), svcS, nullptr);
             obs_data_release(svcS);
-            if (svc) { obs_output_set_service(output, svc); obs_service_release(svc); }
+            if (svc) {
+                // obs_output_set_service() does not take a reference; keep
+                // ours alive until the output is destroyed.
+                obs_output_set_service(output, svc);
+                ownedServices_.push_back(svc);
+            }
         }
 
         MP_LOG(LOG_INFO, "[obs-multipusher] using output type: %s", outputTypes[i]);
@@ -616,8 +621,10 @@ obs_output_t* OutputManager::createRTMPOutput(const std::string& name,
         return nullptr;
     }
 
+    // obs_output_set_service() stores the pointer without taking a reference,
+    // so keep our own reference alive until destroyAll() (see ownedServices_).
     obs_output_set_service(output, service);
-    obs_service_release(service);
+    ownedServices_.push_back(service);
 
     MP_LOG(LOG_INFO, "[obs-multipusher] using output type: rtmp_output (server=%s)",
            server.c_str());
@@ -647,6 +654,11 @@ void OutputManager::destroyAll() {
     }
     slots_.clear();
     signalHandlers_.clear();
+
+    // Release attached services only after their outputs are gone.
+    for (auto* service : ownedServices_)
+        obs_service_release(service);
+    ownedServices_.clear();
 }
 
 // Disconnect every output signal we connected in createOutputs(). Must be called
