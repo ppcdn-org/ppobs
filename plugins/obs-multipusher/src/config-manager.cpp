@@ -91,16 +91,27 @@ bool ConfigManager::Load(const std::string& path) {
 
     char* jsonStr = os_quick_read_utf8_file(path.c_str());
     if (!jsonStr) {
-        MP_LOG(LOG_WARNING, "[obs-multipusher] config file not found: %s, using defaults", path.c_str());
-        // Not a fatal error — use defaults
+        const bool fileExists = os_file_exists(path.c_str());
+        MP_LOG(LOG_WARNING, "[obs-multipusher] config file %s: %s, using defaults",
+               fileExists ? "is unreadable" : "not found", path.c_str());
         cfg_.streams = DefaultStreams();
+        // A file that exists but could not be read (locked/permission/IO) must
+        // be protected exactly like a parse failure. Only a genuinely missing
+        // file may be created by a later Save.
+        persist_allowed_ = !fileExists;
         return false;
     }
 
     obs_data_t* data = obs_data_create_from_json(jsonStr);
     bfree(jsonStr);
     if (!data) {
-        MP_LOG(LOG_ERROR, "[obs-multipusher] failed to parse config JSON: %s", path.c_str());
+        // Keep any good config already in memory and disable saving: an
+        // in-memory default (empty siteName) must never overwrite the still
+        // recoverable file on disk.
+        MP_LOG(LOG_ERROR,
+               "[obs-multipusher] failed to parse config JSON: %s; saving disabled to protect the file",
+               path.c_str());
+        persist_allowed_ = false;
         return false;
     }
 
@@ -220,11 +231,28 @@ bool ConfigManager::Load(const std::string& path) {
         MP_LOG(LOG_WARNING, "[obs-multipusher] config validation: %s", err.c_str());
     }
 
+    persist_allowed_ = true;
     MP_LOG(LOG_INFO, "[obs-multipusher] loaded config: %s, %zu streams", path.c_str(), cfg_.streams.size());
     return true;
 }
 
 bool ConfigManager::Save(const std::string& path) const {
+    // Never clobber a config file we could not parse, and never persist a
+    // half-initialized config (defaults carry an empty siteName) over a good
+    // one on disk.
+    if (!persist_allowed_) {
+        MP_LOG(LOG_WARNING,
+               "[obs-multipusher] refusing to save config after a parse failure: %s",
+               path.c_str());
+        return false;
+    }
+    if (trim(cfg_.siteName).empty()) {
+        MP_LOG(LOG_WARNING,
+               "[obs-multipusher] refusing to save config with an empty siteName: %s",
+               path.c_str());
+        return false;
+    }
+
     obs_data_t* data = obs_data_create();
 
     obs_data_set_bool(data, "enabled", cfg_.enabled);
@@ -299,13 +327,13 @@ bool ConfigManager::Save(const std::string& path) const {
     std::string json = obs_data_get_json(data);
     obs_data_release(data);
 
-    FILE* f = fopen(path.c_str(), "w");
-    if (!f) {
-        MP_LOG(LOG_ERROR, "[obs-multipusher] cannot write config: %s", path.c_str());
+    // Atomic save: write <path>.tmp first, then replace <path> in one step and
+    // keep the previous good file as <path>.bak. Avoids truncating the config
+    // if the process dies mid-write.
+    if (!os_quick_write_utf8_file_safe(path.c_str(), json.c_str(), json.size(), false, "tmp", "bak")) {
+        MP_LOG(LOG_ERROR, "[obs-multipusher] failed to atomically write config: %s", path.c_str());
         return false;
     }
-    fwrite(json.c_str(), 1, json.size(), f);
-    fclose(f);
 
     MP_LOG(LOG_INFO, "[obs-multipusher] saved config: %s", path.c_str());
     return true;

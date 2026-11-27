@@ -29,7 +29,10 @@ public:
     /// Initialize from config. When input.inputResolution is "1080P" the
     /// 1080p "high" rung is dropped and the origin rung itself is capped to
     /// 1080p/3Mbps; otherwise the four-stream 1440p origin ladder is used.
-    void LoadFromConfig(const MultipusherConfig& cfg);
+    /// preserveStatus keeps the per-level status strings of the current ladder
+    /// (Running/Retrying/...). Used when editing Input/Site/Stream during a
+    /// live publish, so refreshing the ladder does not reset the table to Idle.
+    void LoadFromConfig(const MultipusherConfig& cfg, bool preserveStatus = false);
 
     /// Get all output statuses (up to four video outputs).
     std::vector<OutputStatus> GetStatuses() const;

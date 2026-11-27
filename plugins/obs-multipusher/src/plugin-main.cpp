@@ -227,41 +227,67 @@ std::unique_ptr<MultipusherContext> g_ctx;
 // ── MultipusherContext methods ───────────────────────────────────
 
 void MultipusherContext::LoadDefaultConfig() {
-    // Primary: absolute path inside the module's data directory so the config
-    // persists across OBS restarts regardless of the working directory.
+    // Per-profile config: each OBS profile gets its own pusher.local.json.
+    // Fall back to the legacy module-data location only if the frontend
+    // profile path is unavailable.
+    std::string profileDir;
+    char* profPath = obs_frontend_get_current_profile_path();
+    if (profPath) {
+        profileDir = profPath;
+        bfree(profPath);
+    }
+
     std::string path;
+    if (!profileDir.empty()) {
+        if (profileDir.back() != '/' && profileDir.back() != '\\')
+            profileDir += '/';
+        path = profileDir + "pusher.local.json";
+    }
+
+    std::string legacyModule;
     char* modFile = obs_module_file("pusher.local.json");
     if (modFile) {
-        path = modFile;
+        legacyModule = modFile;
         bfree(modFile);
     }
+    const std::string legacyCwd = ConfigManager::DefaultPath();
 
-    // Fallback: CWD-relative search for dev environment / first-time migration.
-    if (path.empty()) {
-        path = ConfigManager::DefaultPath();
-    } else {
-        FILE* f = fopen(path.c_str(), "r");
-        if (!f) {
-            // Absolute path doesn't exist yet — check CWD-relative dev paths.
-            std::string devPath = ConfigManager::DefaultPath();
-            FILE* df = fopen(devPath.c_str(), "r");
-            if (df) {
-                fclose(df);
-                // Load from dev path but will save to absolute path on next write.
-                config.Load(devPath);
-                config.SetPath(path);
-                MP_LOG(LOG_INFO, "[obs-multipusher] migrated config from %s → %s",
-                       devPath.c_str(), path.c_str());
-                FetchAndApplyPushDomain();
-                ApplyConfig();
-                return;
+    if (path.empty())
+        path = !legacyModule.empty() ? legacyModule : legacyCwd;
+
+    FILE* existing = fopen(path.c_str(), "r");
+    const bool exists = (existing != nullptr);
+    if (existing)
+        fclose(existing);
+
+    if (!exists) {
+        // First run in this profile: migrate an existing legacy config so
+        // the operator keeps their settings, then persist to the profile dir.
+        std::string src;
+        const std::string candidates[2] = {legacyModule, legacyCwd};
+        for (const auto& candidate : candidates) {
+            if (candidate.empty() || candidate == path)
+                continue;
+            FILE* lf = fopen(candidate.c_str(), "r");
+            if (lf) {
+                fclose(lf);
+                src = candidate;
+                break;
             }
-        } else {
-            fclose(f);
         }
+        if (!src.empty()) {
+            config.Load(src);
+            config.SetPath(path);
+            MP_LOG(LOG_INFO, "[obs-multipusher] migrated config from %s -> %s",
+                   src.c_str(), path.c_str());
+            config.Save(path);
+        } else {
+            config.Load(path);
+        }
+    } else {
+        config.Load(path);
     }
 
-    config.Load(path);
     MP_LOG(LOG_INFO, "[obs-multipusher] config path: %s", path.c_str());
     FetchAndApplyPushDomain();
     ApplyConfig();
@@ -301,8 +327,13 @@ bool MultipusherContext::StartPublishing() {
     std::string err = config.Validate();
     if (!err.empty()) {
         MP_LOG(LOG_ERROR, "[obs-multipusher] config invalid: %s", err.c_str());
+        // Make the failure visible in the status table instead of leaving it
+        // at "Idle", and remember it so the dock can stop its 500 ms retries.
+        lastStartError = err;
+        ladder.SetAllStatus("Error: " + err);
         return false;
     }
+    lastStartError.clear();
 
     // Save config before starting
     config.Save(config.Path());

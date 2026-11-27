@@ -7,8 +7,15 @@
 
 // ── StreamLadder ───────────────────────────────────────────────────
 
-void StreamLadder::LoadFromConfig(const MultipusherConfig& cfg) {
+void StreamLadder::LoadFromConfig(const MultipusherConfig& cfg, bool preserveStatus) {
     std::lock_guard<std::mutex> lock(*mu_);
+
+    std::map<std::string, std::string> prevStatus;
+    if (preserveStatus) {
+        for (auto& os : outputs_)
+            prevStatus[os.level] = os.status;
+    }
+
     cfg_ = cfg;
 
     // The panel's Input selector is authoritative: 4K input uses the full
@@ -128,6 +135,19 @@ void StreamLadder::LoadFromConfig(const MultipusherConfig& cfg) {
         }
 
         outputs_.push_back(os);
+    }
+
+    // Editing Input/Site/Stream during a live publish rebuilds the ladder;
+    // carry the live statuses over instead of resetting everything to Idle
+    // (fresh per-stream errors like missing TX_KEY are kept).
+    if (preserveStatus) {
+        for (auto& os : outputs_) {
+            if (os.status != "Idle")
+                continue;
+            auto it = prevStatus.find(os.level);
+            if (it != prevStatus.end())
+                os.status = it->second;
+        }
     }
 }
 

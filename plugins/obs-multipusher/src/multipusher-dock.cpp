@@ -14,6 +14,7 @@
 #include <QCheckBox>
 #include <QTimeEdit>
 #include <QDateTime>
+#include <QMessageBox>
 #include <QLayout>
 #include <array>
 #include <cstddef>
@@ -65,7 +66,7 @@ void MultipusherDock::Register() {
             if (event != OBS_FRONTEND_EVENT_FINISHED_LOADING) return;
             QMainWindow* mw = static_cast<QMainWindow*>(obs_frontend_get_main_window());
             if (!mw) return;
-            auto* d = new QDockWidget(QString::fromUtf8("Multipusher v1.1.6"), mw);
+            auto* d = new QDockWidget(QString::fromUtf8("Multipusher v1.1.7"), mw);
             d->setObjectName("obsMultipusherDock");
             d->setWidget(new MultipusherDock(d));
             mw->addDockWidget(Qt::BottomDockWidgetArea, d);
@@ -227,7 +228,7 @@ void MultipusherDock::onInputChanged(int index) {
     if (ctx()) {
         auto& cfg = ctx()->config.GetMutable();
         cfg.input.inputResolution = TO_STD(input);
-        ctx()->ladder.LoadFromConfig(cfg);
+        ctx()->ladder.LoadFromConfig(cfg, ctx()->publishing);
         ctx()->config.Save(ctx()->config.Path());
         if (ctx()->publishing)
             appendLog("Input changed; restart publishing to apply the new stream ladder");
@@ -247,7 +248,7 @@ void MultipusherDock::onSiteNameChanged(int index) {
         cfg.siteName = TO_STD(BuildStreamName(siteName, streamNameCombo_->currentText()));
         cfg.input.videoLayout = (streamNameCombo_->currentText() == "fwv") ? "portrait" : "landscape";
         cfg.input.inputResolution = TO_STD(inputCombo_->currentText());
-        ctx()->ladder.LoadFromConfig(cfg);
+        ctx()->ladder.LoadFromConfig(cfg, ctx()->publishing);
         ctx()->config.Save(ctx()->config.Path());
     }
     refreshStreamTable();
@@ -264,7 +265,7 @@ void MultipusherDock::onStreamNameChanged(int index) {
         std::string lower = Utils::ToLower(name);
         cfg.input.videoLayout = (lower.find("fwv") != std::string::npos) ? "portrait" : "landscape";
         cfg.input.inputResolution = TO_STD(inputCombo_->currentText());
-        ctx()->ladder.LoadFromConfig(cfg);
+        ctx()->ladder.LoadFromConfig(cfg, ctx()->publishing);
         ctx()->config.Save(ctx()->config.Path());
     }
     refreshStreamTable();
@@ -320,7 +321,7 @@ void MultipusherDock::readUItoConfig() {
     cfg.input.videoLayout = (streamNameCombo_->currentText() == "fwv") ? "portrait" : "landscape";
     cfg.input.inputResolution = TO_STD(inputCombo_->currentText());
     // Only update the ladder for table display, don't reconfigure outputs
-    ctx()->ladder.LoadFromConfig(cfg);
+    ctx()->ladder.LoadFromConfig(cfg, ctx()->publishing);
 }
 
 // ── Stream table ─────────────────────────────────────────────────
@@ -399,7 +400,16 @@ void MultipusherDock::appendLog(const QString& text) {
 // ── Start / Stop toggle ──────────────────────────────────────────
 
 void MultipusherDock::onPubButtonClicked() {
-    if (!ctx() || intervalMode_) return;
+    if (!ctx()) return;
+
+    if (intervalMode_) {
+        // Previously this returned silently, which reads as "the button is
+        // broken" on site. Tell the operator to leave interval mode first.
+        QMessageBox::information(this, "Multipusher",
+                                 "Interval publish mode is active.\n\nStop interval publishing "
+                                 "before starting a manual publish.");
+        return;
+    }
 
     if (ctx()->publishing) {
         MP_LOG(LOG_INFO, "[obs-multipusher] user clicked Stop");
@@ -537,7 +547,17 @@ void MultipusherDock::updateIntervalControl() {
     if (active && !ctx()->publishing) {
         ctx()->qualityBoostPercent = qualitySpin_ ? qualitySpin_->value() : 0;
         MP_LOG(LOG_INFO, "[obs-multipusher] interval active -> starting publish");
-        ctx()->StartPublishing();
+        if (!ctx()->StartPublishing()) {
+            // Validation/start failed: StartPublishing() already put a visible
+            // "Error: ..." (or Stopped) into the status table. Stop the 500 ms
+            // retry loop instead of hammering StartPublishing forever.
+            intervalMode_ = false;
+            MP_LOG(LOG_WARNING,
+                   "[obs-multipusher] interval publish failed (%s); automatic retries stopped",
+                   ctx()->lastStartError.empty() ? "output start failed" : ctx()->lastStartError.c_str());
+            appendLog("Interval publish failed; automatic retry stopped");
+            updateButtons();
+        }
     } else if (!active && ctx()->publishing) {
         MP_LOG(LOG_INFO, "[obs-multipusher] interval inactive -> stopping publish");
         ctx()->StopPublishing();
@@ -570,7 +590,7 @@ void MultipusherDock::onProtocolChanged(int) {
     if (cfg.protocol == proto) return;
 
     cfg.protocol = proto;
-    ctx()->ladder.LoadFromConfig(cfg);
+    ctx()->ladder.LoadFromConfig(cfg, ctx()->publishing);
     ctx()->config.Save(ctx()->config.Path());
     MP_LOG(LOG_INFO, "[obs-multipusher] protocol changed to %s (saved to config)", proto.c_str());
     if (ctx()->publishing)

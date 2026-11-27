@@ -110,4 +110,9 @@ private:
 
     MultipusherConfig cfg_;
     std::string       path_;
+
+    // False when Load() found an existing file but could not parse it. Save()
+    // must then refuse to write, or an in-memory default (empty siteName)
+    // would clobber the operator's still-recoverable good config on disk.
+    bool persist_allowed_ = true;
 };
