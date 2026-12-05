@@ -88,7 +88,8 @@ private:
 
 	static void RawVideo(void *param, struct video_data *frame);
 	void DecodeLoop();
-	void DrainDecoder();
+	bool OpenDecoder(bool prefer_hardware);
+	int DrainDecoder();
 	void CompareFrame(AVFrame *frame);
 
 	struct RefFrame {
@@ -142,8 +143,13 @@ private:
 	int64_t frame_dur_us = 16667;
 
 	AVCodecContext *decoder = nullptr;
+	int codec_id = 0;
+	std::vector<uint8_t> decoder_headers; // decode thread only
+	bool hardware_decoder = false;
+	bool logged_hardware_frame = false;
 	SwsContext *sws = nullptr;
 	AVFrame *dec_frame = nullptr;
+	AVFrame *cpu_frame = nullptr;
 
 	// Downscale destination planes (decode thread only). U/V are scaled
 	// too because sws wants complete YUV420P output, but only Y is

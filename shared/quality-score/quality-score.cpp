@@ -6,11 +6,13 @@
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
 #include <libswscale/swscale.h>
 }
 
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstring>
 
 /* Ring/queue depths. 180 reference frames is ~3s at 60fps (~23MB at the
@@ -57,6 +59,68 @@ static AVCodecID codec_id_from_name(const char *codec)
 	if (strcmp(codec, "av1") == 0)
 		return AV_CODEC_ID_AV1;
 	return AV_CODEC_ID_NONE;
+}
+
+#ifdef _WIN32
+static AVPixelFormat select_d3d11_format(AVCodecContext *, const AVPixelFormat *formats)
+{
+	for (; *formats != AV_PIX_FMT_NONE; ++formats)
+		if (*formats == AV_PIX_FMT_D3D11)
+			return *formats;
+	return AV_PIX_FMT_NONE;
+}
+#endif
+
+bool QualityScorer::OpenDecoder(bool prefer_hardware)
+{
+#ifndef _WIN32
+	prefer_hardware = false;
+#endif
+	avcodec_free_context(&decoder);
+	hardware_decoder = false;
+	const AVCodec *codec = avcodec_find_decoder(static_cast<AVCodecID>(codec_id));
+	for (bool hardware = prefer_hardware;; hardware = false) {
+		decoder = avcodec_alloc_context3(codec);
+		if (!decoder)
+			return false;
+		decoder->thread_count = 2;
+		if (!decoder_headers.empty()) {
+			decoder->extradata = static_cast<uint8_t *>(
+				av_mallocz(decoder_headers.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+			if (!decoder->extradata) {
+				avcodec_free_context(&decoder);
+				return false;
+			}
+			memcpy(decoder->extradata, decoder_headers.data(), decoder_headers.size());
+			decoder->extradata_size = static_cast<int>(decoder_headers.size());
+		}
+
+		bool ready = !hardware;
+#ifdef _WIN32
+		if (hardware) {
+			for (int i = 0; const AVCodecHWConfig *config = avcodec_get_hw_config(codec, i); ++i) {
+				if (config->pix_fmt != AV_PIX_FMT_D3D11 ||
+				    !(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
+					continue;
+				ready = av_hwdevice_ctx_create(&decoder->hw_device_ctx, AV_HWDEVICE_TYPE_D3D11VA,
+							       nullptr, nullptr, 0) >= 0;
+				if (ready)
+					decoder->get_format = select_d3d11_format;
+				break;
+			}
+		}
+#endif
+		if (ready && avcodec_open2(decoder, codec, nullptr) >= 0) {
+			hardware_decoder = hardware;
+			blog(LOG_INFO, "[quality-score] decoder initialized: %s %s, extradata=%zu bytes", codec->name,
+			     hardware ? "D3D11VA" : "software", decoder_headers.size());
+			return true;
+		}
+		avcodec_free_context(&decoder);
+		if (!hardware)
+			return false;
+		blog(LOG_INFO, "[quality-score] D3D11VA unavailable for %s; using software decoder", codec->name);
+	}
 }
 
 /* Mean SSIM over non-overlapping 8x8 luma blocks (x264-style), standard
@@ -144,8 +208,8 @@ void QualityScorer::Start(obs_output_t *output)
 	}
 
 	const char *codec = obs_encoder_get_codec(encoder);
-	const AVCodecID codec_id = codec_id_from_name(codec);
-	const AVCodec *avdec = codec_id != AV_CODEC_ID_NONE ? avcodec_find_decoder(codec_id) : nullptr;
+	codec_id = codec_id_from_name(codec);
+	const AVCodec *avdec = avcodec_find_decoder(static_cast<AVCodecID>(codec_id));
 	if (!avdec) {
 		blog(LOG_WARNING, "[quality-score] no decoder available for codec '%s', not starting",
 		     codec ? codec : "(null)");
@@ -156,16 +220,6 @@ void QualityScorer::Start(obs_output_t *output)
 	const uint32_t enc_height = obs_encoder_get_height(encoder);
 	if (!enc_width || !enc_height) {
 		blog(LOG_WARNING, "[quality-score] encoder has no dimensions yet, not starting");
-		return;
-	}
-
-	decoder = avcodec_alloc_context3(avdec);
-	if (!decoder)
-		return;
-	decoder->thread_count = 2;
-	if (avcodec_open2(decoder, avdec, nullptr) < 0) {
-		blog(LOG_WARNING, "[quality-score] failed to open %s decoder, not starting", codec);
-		avcodec_free_context(&decoder);
 		return;
 	}
 
@@ -181,6 +235,14 @@ void QualityScorer::Start(obs_output_t *output)
 		frame_dur_us = (int64_t)voi->fps_den * 1000000 / voi->fps_num;
 
 	dec_frame = av_frame_alloc();
+	cpu_frame = av_frame_alloc();
+	if (!dec_frame || !cpu_frame) {
+		av_frame_free(&dec_frame);
+		av_frame_free(&cpu_frame);
+		return;
+	}
+	decoder_headers.clear();
+	logged_hardware_frame = false;
 	det_y.assign((size_t)det_width * det_height, 0);
 	det_u.assign((size_t)(det_width / 2) * (det_height / 2), 0);
 	det_v.assign((size_t)(det_width / 2) * (det_height / 2), 0);
@@ -204,14 +266,11 @@ void QualityScorer::Start(obs_output_t *output)
 	consecutive_errors = 0;
 	refs.clear();
 
-	/* Protocol-independent: tap this output's encoded packets directly,
-	 * whatever its type (SRT/RTMP/WHIP). Register before the thread so
-	 * OnPacket's started check holds once both are up. */
-	obs_output_add_packet_callback(output, PacketTap, this);
-
+	/* Start the queue before registering the tap so it can keep the first IDR. */
 	running = true;
 	decode_thread = std::thread(&QualityScorer::DecodeLoop, this);
 	started = true;
+	obs_output_add_packet_callback(output, PacketTap, this);
 
 	/* Register the reference tap last so RawVideo's started check holds.
 	 * Every frame (divisor 1) is needed: which instants get scored is
@@ -260,6 +319,7 @@ void QualityScorer::Stop()
 	}
 	if (dec_frame)
 		av_frame_free(&dec_frame);
+	av_frame_free(&cpu_frame);
 	if (decoder)
 		avcodec_free_context(&decoder);
 
@@ -302,11 +362,8 @@ void QualityScorer::OnPacket(struct encoder_packet *packet)
 	if (!running)
 		return;
 
-	if (wait_keyframe) {
-		if (!packet->keyframe)
-			return;
-		wait_keyframe = false;
-	}
+	if ((wait_keyframe && !packet->keyframe) || !packet->size || packet->size > INT_MAX)
+		return;
 
 	if (queue.size() >= MAX_QUEUE) {
 		/* Decoder fell way behind realtime: drop everything and pick
@@ -329,8 +386,23 @@ void QualityScorer::OnPacket(struct encoder_packet *packet)
 	memcpy(pkt->data, packet->data, packet->size);
 	pkt->pts = pts_us;
 	pkt->dts = pts_us;
-	if (packet->keyframe)
+	if (packet->keyframe) {
 		pkt->flags |= AV_PKT_FLAG_KEY;
+		/* NVENC only exposes sequence headers once it emits its first packet.
+		 * Copy them on the producer thread, where the encoder is still live. */
+		uint8_t *headers = nullptr;
+		size_t size = 0;
+		if (obs_encoder_get_extra_data(packet->encoder, &headers, &size) && headers && size &&
+		    size <= INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+			uint8_t *side = av_packet_new_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, size);
+			if (!side) {
+				av_packet_free(&pkt);
+				return;
+			}
+			memcpy(side, headers, size);
+		}
+		wait_keyframe = false;
+	}
 
 	queue.push_back(pkt);
 	queue_cv.notify_one();
@@ -371,10 +443,52 @@ void QualityScorer::DecodeLoop()
 			queue.pop_front();
 		}
 
-		int ret = avcodec_send_packet(decoder, pkt);
-		if (ret == AVERROR(EAGAIN)) {
-			DrainDecoder();
-			ret = avcodec_send_packet(decoder, pkt);
+		size_t size = 0;
+		const uint8_t *headers = av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &size);
+		const bool changed = headers &&
+				     (size != decoder_headers.size() || memcmp(headers, decoder_headers.data(), size));
+		if (changed)
+			decoder_headers.assign(headers, headers + size);
+		// These headers configure the decoder context, not the packet payload.
+		av_packet_free_side_data(pkt);
+		if ((!decoder || changed) && !OpenDecoder(!decoder || hardware_decoder)) {
+			av_packet_free(&pkt);
+			blog(LOG_WARNING, "[quality-score] failed to open scoring decoder");
+			dead = true;
+			return;
+		}
+
+		auto decode = [this, pkt]() {
+			int ret = avcodec_send_packet(decoder, pkt);
+			if (ret == AVERROR(EAGAIN)) {
+				ret = DrainDecoder();
+				if (ret < 0)
+					return ret;
+				ret = avcodec_send_packet(decoder, pkt);
+			}
+			return ret < 0 ? ret : DrainDecoder();
+		};
+		int ret = decode();
+		if (ret < 0 && hardware_decoder) {
+			blog(LOG_WARNING, "[quality-score] D3D11VA decode or frame transfer failed (%d); using software",
+			     ret);
+			if (!OpenDecoder(false)) {
+				av_packet_free(&pkt);
+				dead = true;
+				return;
+			}
+			if (pkt->flags & AV_PKT_FLAG_KEY) {
+				ret = decode();
+			} else {
+				/* The new decoder needs a fresh random access point. */
+				std::lock_guard<std::mutex> lock(queue_mutex);
+				for (AVPacket *queued : queue)
+					av_packet_free(&queued);
+				queue.clear();
+				wait_keyframe = true;
+				resyncs.fetch_add(1);
+				ret = 0;
+			}
 		}
 		av_packet_free(&pkt);
 
@@ -394,17 +508,32 @@ void QualityScorer::DecodeLoop()
 			continue;
 		}
 		consecutive_errors = 0;
-
-		DrainDecoder();
 	}
 }
 
-void QualityScorer::DrainDecoder()
+int QualityScorer::DrainDecoder()
 {
-	while (avcodec_receive_frame(decoder, dec_frame) == 0) {
-		CompareFrame(dec_frame);
+	int ret;
+	while ((ret = avcodec_receive_frame(decoder, dec_frame)) == 0) {
+		if (dec_frame->hw_frames_ctx) {
+			ret = av_hwframe_transfer_data(cpu_frame, dec_frame, 0);
+			if (ret >= 0) {
+				if (!logged_hardware_frame) {
+					blog(LOG_INFO, "[quality-score] first hardware-decoded frame transferred from D3D11VA");
+					logged_hardware_frame = true;
+				}
+				cpu_frame->pts = dec_frame->pts;
+				CompareFrame(cpu_frame);
+			}
+			av_frame_unref(cpu_frame);
+		} else {
+			CompareFrame(dec_frame);
+		}
 		av_frame_unref(dec_frame);
+		if (ret < 0)
+			return ret;
 	}
+	return ret == AVERROR(EAGAIN) || ret == AVERROR_EOF ? 0 : ret;
 }
 
 void QualityScorer::CompareFrame(AVFrame *frame)
