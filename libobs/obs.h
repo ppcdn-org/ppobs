@@ -2063,6 +2063,9 @@ EXPORT void obs_output_set_service(obs_output_t *output, obs_service_t *service)
 /** Gets the current service associated with this output. */
 EXPORT obs_service_t *obs_output_get_service(const obs_output_t *output);
 
+/** Enables same-codec video encoder fallback when initializing this output. */
+EXPORT void obs_output_set_video_encoder_fallback(obs_output_t *output, bool enabled);
+
 /**
  * Sets the reconnect settings.  Set retry_count to 0 to disable reconnecting.
  */

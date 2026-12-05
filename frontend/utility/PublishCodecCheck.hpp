@@ -4,6 +4,17 @@
 
 #include <obs.hpp>
 
+inline bool IsPPCDNEncoderFallbackService(obs_service_t *service)
+{
+	const char *id = obs_service_get_id(service);
+	const char *protocol = obs_service_get_protocol(service);
+	return id && protocol &&
+	       (strcmp(id, "whip_custom") == 0 ||
+		(strcmp(id, "rtmp_custom") == 0 &&
+		 (astrcmpi(protocol, "SRT") == 0 || astrcmpi(protocol, "RTMP") == 0 ||
+		  astrcmpi(protocol, "RTSP") == 0)));
+}
+
 // A SRT publish URL may pin the stream to one codec by ending its streamid
 // pathname in /h264 or /hevc (see the HEVC/H264 multitrack design's §3.1).
 // The server can only discover the actual codec once the MPEG-TS PMT

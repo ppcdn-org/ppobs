@@ -122,7 +122,7 @@ static void *gpu_encode_thread(void *data)
 
 			if (encoder->reconfigure_requested) {
 				encoder->reconfigure_requested = false;
-				encoder->info.update(encoder->context.data, encoder->context.settings);
+				obs_encoder_apply_backend_update(encoder);
 			}
 
 			// an explicit counter is used instead of remainder calculation

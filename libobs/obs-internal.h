@@ -1210,6 +1210,7 @@ struct keyframe_group_data {
 struct obs_output {
 	struct obs_context_data context;
 	struct obs_output_info info;
+	bool video_encoder_fallback;
 
 	/* indicates ownership of the info.id buffer */
 	bool owns_info_id;
@@ -1358,6 +1359,7 @@ struct obs_encoder {
 
 	/* allows re-routing to another encoder */
 	struct obs_encoder_info orig_info;
+	bool map_publish_backend_settings;
 
 	pthread_mutex_t init_mutex;
 
@@ -1449,7 +1451,10 @@ struct obs_encoder {
 extern struct obs_encoder_info *find_encoder(const char *id);
 
 extern bool obs_encoder_initialize(obs_encoder_t *encoder);
+extern bool obs_encoder_initialize_for_output(obs_encoder_t *encoder, const char *output_name, size_t slot,
+					      bool *initialized_here);
 extern void obs_encoder_shutdown(obs_encoder_t *encoder);
+extern void obs_encoder_apply_backend_update(obs_encoder_t *encoder);
 
 extern void obs_encoder_start(obs_encoder_t *encoder, encoded_callback_t new_packet, void *param);
 extern void obs_encoder_stop(obs_encoder_t *encoder, encoded_callback_t new_packet, void *param);

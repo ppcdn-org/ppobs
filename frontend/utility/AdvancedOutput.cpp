@@ -1225,6 +1225,8 @@ bool AdvancedOutput::StartStreaming(obs_service_t *service)
 	if (!StartCompanionStream())
 		return false;
 
+	obs_output_set_video_encoder_fallback(streamOutput,
+					      !multitrackVideoActive && IsPPCDNEncoderFallbackService(service));
 	if (obs_output_start(streamOutput)) {
 		if (multitrackVideo && multitrackVideoActive)
 			multitrackVideo->StartedStreaming();

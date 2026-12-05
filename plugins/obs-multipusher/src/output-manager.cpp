@@ -128,87 +128,8 @@ bool OutputManager::Start() {
             MP_LOG(LOG_ERROR, "[obs-multipusher] failed to start output %s: %s",
                    slot.level.c_str(), err ? err : "unknown error");
 
-            // If the video encoder is hardware-accelerated (NVENC/QSV/AMF) and its
-            // initialization failed (a common symptom on machines where the GPU driver
-            // is misconfigured, outdated, or the GPU is in a low-power state), fall
-            // back to software x264 and retry once.
-            bool retried = false;
-            if (slot.videoEncoder) {
-                const char* encId = obs_encoder_get_id(slot.videoEncoder);
-                std::string encIdStr = encId ? encId : "";
-                bool isHw = (encIdStr.find("nvenc") != std::string::npos) ||
-                            (encIdStr.find("qsv")   != std::string::npos) ||
-                            (encIdStr.find("amf")   != std::string::npos);
-                if (isHw) {
-                    MP_LOG(LOG_WARNING, "[obs-multipusher] hardware encoder %s failed to init for %s, falling back to obs_x264",
-                           encIdStr.c_str(), slot.level.c_str());
-
-                    // Destroy hardware encoder, create software x264 replacement
-                    obs_encoder_release(slot.videoEncoder);
-                    slot.videoEncoder = nullptr;
-
-                    slot.videoEncoder = obs_video_encoder_create(
-                        "obs_x264", (slot.level + "_venc").c_str(), nullptr, nullptr);
-                    if (slot.videoEncoder) {
-                        // Apply same bitrate settings
-                        obs_data_t* s = obs_data_create();
-                        int bitrateKbps = 2000;
-                        std::string br = slot.streamCfg.videoBitrate;
-                        if (!br.empty() && (br.back() == 'k' || br.back() == 'K')) {
-                            br.pop_back();
-                            bitrateKbps = std::stoi(br);
-                        }
-                        bitrateKbps = applyQualityBoost(bitrateKbps, qualityBoostPercent_);
-                        obs_data_set_string(s, "rate_control", "CBR");
-                        obs_data_set_int(s, "bitrate", bitrateKbps);
-                        obs_data_set_int(s, "keyint_sec", 2);
-                        obs_data_set_string(s, "preset", "veryfast");
-                        obs_data_set_string(s, "profile", "high");
-                        obs_data_set_int(s, "bf", 0);
-                        obs_encoder_update(slot.videoEncoder, s);
-                        obs_data_release(s);
-
-                        obs_encoder_set_video(slot.videoEncoder, obs_get_video());
-
-                        // Re-scale to the configured resolution
-                        int width = slot.streamCfg.portraitWidth;
-                        int height = slot.streamCfg.portraitHeight;
-                        if (config_.input.videoLayout == "landscape") {
-                            width  = slot.streamCfg.landscapeWidth;
-                            height = slot.streamCfg.landscapeHeight;
-                        }
-                        if (width > 0 && height > 0) {
-                            obs_encoder_set_scaled_size(slot.videoEncoder,
-                                static_cast<uint32_t>(width), static_cast<uint32_t>(height));
-                            obs_encoder_set_gpu_scale_type(slot.videoEncoder, OBS_SCALE_BICUBIC);
-                        }
-
-                        // Re-attach encoder to output and retry
-                        obs_output_set_video_encoder(slot.output, slot.videoEncoder);
-
-                        MP_LOG(LOG_INFO, "[obs-multipusher] retrying %s with software encoder...",
-                               slot.level.c_str());
-                        if (obs_output_start(slot.output)) {
-                            anyStarted = true;
-                            retried = true;
-                            MP_LOG(LOG_INFO, "[obs-multipusher] started output (sw fallback): %s → %s",
-                                   slot.level.c_str(), Utils::MaskTxSecret(slot.srtURL).c_str());
-                        } else {
-                            const char* err2 = obs_output_get_last_error(slot.output);
-                            MP_LOG(LOG_ERROR, "[obs-multipusher] software fallback also failed for %s: %s",
-                                   slot.level.c_str(), err2 ? err2 : "unknown error");
-                        }
-                    } else {
-                        MP_LOG(LOG_ERROR, "[obs-multipusher] failed to create software encoder for %s",
-                               slot.level.c_str());
-                    }
-                }
-            }
-
-            if (!retried) {
-                slot.status = "Stopped";
-                emitStatus(slot.streamName, "Stopped");
-            }
+            slot.status = "Stopped";
+            emitStatus(slot.streamName, "Stopped");
         }
     }
 
@@ -304,7 +225,7 @@ obs_encoder_t* OutputManager::createVideoEncoder(const StreamConfig& sc) {
     std::string codec = Utils::ToLower(sc.videoCodec);
 
     if (codec == "h264" || codec == "libx264" || codec == "h264_qsv" || codec == "h264_nvenc") {
-        // Priority: NVIDIA NVENC (OBS 30+ texture encoder) → Intel QSV v2 → AMD AMF → x264 (software)
+        // Priority: NVIDIA NVENC, Intel QSV, then x264.
         // Only probe IDs that OBS actually registers; avoid stale names whose
         // encoderTypeExists() may return true but that fail at init time.
         encoderId = "obs_x264"; // safe default
@@ -312,18 +233,17 @@ obs_encoder_t* OutputManager::createVideoEncoder(const StreamConfig& sc) {
             encoderId = "obs_nvenc_h264_tex";
         else if (encoderTypeExists("obs_qsv11_v2"))
             encoderId = "obs_qsv11_v2";
-        else if (encoderTypeExists("h264_texture_amf"))
-            encoderId = "h264_texture_amf";
     } else if (codec == "hevc" || codec == "h265" || codec == "libx265" || codec == "hevc_qsv" || codec == "hevc_nvenc") {
-        // Priority: NVIDIA HEVC (OBS 30+) → Intel QSV HEVC → AMD AMF → H.264 fallback
+        // Keep the wire codec: x264 cannot encode HEVC.
         if (encoderTypeExists("obs_nvenc_hevc_tex"))
             encoderId = "obs_nvenc_hevc_tex";
         else if (encoderTypeExists("obs_qsv11_hevc"))
             encoderId = "obs_qsv11_hevc";
-        else if (encoderTypeExists("h265_texture_amf"))
-            encoderId = "h265_texture_amf";
-        else
-            encoderId = "obs_x264"; // fallback to H.264
+    }
+
+    if (encoderId.empty() || !encoderTypeExists(encoderId.c_str())) {
+        MP_LOG(LOG_ERROR, "[obs-multipusher] no registered %s encoder for %s", codec.c_str(), sc.level.c_str());
+        return nullptr;
     }
 
     obs_encoder_t* encoder = obs_video_encoder_create(
@@ -334,10 +254,9 @@ obs_encoder_t* OutputManager::createVideoEncoder(const StreamConfig& sc) {
     );
 
     if (!encoder) {
-        MP_LOG(LOG_WARNING, "[obs-multipusher] encoder '%s' not found for level %s, falling back to obs_x264",
+        MP_LOG(LOG_ERROR, "[obs-multipusher] cannot create encoder '%s' for level %s",
                encoderId.c_str(), sc.level.c_str());
-        encoder = obs_video_encoder_create("obs_x264", (sc.level + "_venc").c_str(), nullptr, nullptr);
-        if (!encoder) return nullptr;
+        return nullptr;
     }
 
     // Configure encoder settings
@@ -472,6 +391,7 @@ void OutputManager::createOutputs() {
         }
 
         // ── Set encoders on output ──────────────────────────────
+        obs_output_set_video_encoder_fallback(slot.output, true);
         if (slot.videoEncoder)
             obs_output_set_video_encoder(slot.output, slot.videoEncoder);
         if (slot.audioEncoder)

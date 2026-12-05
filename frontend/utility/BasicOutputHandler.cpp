@@ -600,6 +600,7 @@ bool BasicOutputHandler::StartCompanionStream()
 
 	stoppingStreamPair = false;
 
+	obs_output_set_video_encoder_fallback(hevcStreamOutput, true);
 	if (obs_output_start(hevcStreamOutput))
 		return true;
 
@@ -948,6 +949,7 @@ void BasicOutputHandler::StartCropOutput(obs_service_t *service, obs_encoder_t *
 
 	cropStopStreaming.Connect(obs_output_get_signal_handler(cropOutput), "stop", OBSCropStopStreaming, this);
 
+	obs_output_set_video_encoder_fallback(cropOutput, true);
 	if (!obs_output_start(cropOutput)) {
 		const char *error = obs_output_get_last_error(cropOutput);
 		blog(LOG_WARNING, "[crop] failed to start the crop publish (%s); main publish continues",

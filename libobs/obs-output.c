@@ -1164,6 +1164,12 @@ obs_service_t *obs_output_get_service(const obs_output_t *output)
 	return obs_output_valid(output, "obs_output_get_service") ? output->service : NULL;
 }
 
+void obs_output_set_video_encoder_fallback(obs_output_t *output, bool enabled)
+{
+	if (obs_output_valid(output, "obs_output_set_video_encoder_fallback") && !active(output))
+		output->video_encoder_fallback = enabled;
+}
+
 void obs_output_set_reconnect_settings(obs_output_t *output, int retry_count, int retry_sec)
 {
 	if (!obs_output_valid(output, "obs_output_set_reconnect_settings"))
@@ -2601,12 +2607,14 @@ static inline bool initialize_audio_encoders(obs_output_t *output)
 	return true;
 }
 
-static inline bool initialize_video_encoders(obs_output_t *output)
+static inline bool initialize_video_encoders(obs_output_t *output, bool *initialized_here)
 {
 	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
 		obs_encoder_t *video = output->video_encoders[i];
 
-		if (video && !obs_encoder_initialize(video)) {
+		if (video && !(output->video_encoder_fallback
+			       ? obs_encoder_initialize_for_output(video, output->context.name, i, &initialized_here[i])
+			       : obs_encoder_initialize(video))) {
 			obs_output_set_last_error(output, obs_encoder_get_last_error(video));
 			return false;
 		}
@@ -2656,12 +2664,24 @@ bool obs_output_initialize_encoders(obs_output_t *output, uint32_t flags)
 	if (active(output))
 		return delay_active(output);
 
-	if (flag_video(output) && !initialize_video_encoders(output))
-		return false;
-	if (flag_audio(output) && !initialize_audio_encoders(output))
-		return false;
+	bool initialized_here[MAX_OUTPUT_VIDEO_ENCODERS] = {0};
+	if ((!flag_video(output) || initialize_video_encoders(output, initialized_here)) &&
+	    (!flag_audio(output) || initialize_audio_encoders(output)))
+		return true;
 
-	return true;
+	/* No capture started. Free sessions opened by this failed attempt. */
+	for (size_t i = 0; i < MAX_OUTPUT_VIDEO_ENCODERS; i++) {
+		if (!initialized_here[i])
+			continue;
+		obs_encoder_t *video = output->video_encoders[i];
+		pthread_mutex_lock(&video->init_mutex);
+		if (!obs_encoder_active(video)) {
+			obs_encoder_shutdown(video);
+			video->initialized = false;
+		}
+		pthread_mutex_unlock(&video->init_mutex);
+	}
+	return false;
 }
 
 static bool begin_delayed_capture(obs_output_t *output)

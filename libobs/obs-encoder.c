@@ -542,6 +542,39 @@ obs_properties_t *obs_encoder_properties(const obs_encoder_t *encoder)
 	return NULL;
 }
 
+static obs_data_t *publish_backend_settings(const struct obs_encoder_info *backend, obs_data_t *source)
+{
+	obs_data_t *settings = get_defaults(backend);
+	const char *rate = obs_data_get_string(source, "rate_control");
+	const bool vbr = astrcmpi(rate, "VBR") == 0;
+	const long long bitrate = obs_data_get_int(source, "bitrate");
+	const long long max_bitrate = obs_data_get_int(source, "max_bitrate");
+
+	/* Vendor-specific quality modes and presets are not interchangeable. */
+	obs_data_set_string(settings, "rate_control", vbr ? "VBR" : "CBR");
+	if (bitrate > 0)
+		obs_data_set_int(settings, "bitrate", bitrate);
+	if (vbr && obs_data_has_default_value(settings, "max_bitrate"))
+		obs_data_set_int(settings, "max_bitrate", max_bitrate > bitrate ? max_bitrate : bitrate);
+	obs_data_set_int(settings, "keyint_sec", obs_data_get_int(source, "keyint_sec"));
+	const long long bf = obs_data_has_user_value(source, "bf") ? obs_data_get_int(source, "bf")
+								  : obs_data_get_int(source, "bframes");
+	obs_data_set_int(settings, "bf", bf);
+	obs_data_set_int(settings, "bframes", bf);
+	obs_data_set_bool(settings, "repeat_headers", obs_data_get_bool(source, "repeat_headers"));
+	return settings;
+}
+
+void obs_encoder_apply_backend_update(obs_encoder_t *encoder)
+{
+	obs_data_t *settings = encoder->context.settings;
+	if (encoder->map_publish_backend_settings)
+		settings = publish_backend_settings(&encoder->info, settings);
+	encoder->info.update(encoder->context.data, settings);
+	if (encoder->map_publish_backend_settings)
+		obs_data_release(settings);
+}
+
 void obs_encoder_update(obs_encoder_t *encoder, obs_data_t *settings)
 {
 	if (!obs_encoder_valid(encoder, "obs_encoder_update"))
@@ -564,7 +597,7 @@ void obs_encoder_update(obs_encoder_t *encoder, obs_data_t *settings)
 	if (encoder_active(encoder)) {
 		encoder->reconfigure_requested = true;
 	} else {
-		encoder->info.update(encoder->context.data, encoder->context.settings);
+		obs_encoder_apply_backend_update(encoder);
 	}
 }
 
@@ -629,6 +662,7 @@ static void intitialize_audio_encoder(struct obs_encoder *encoder)
 }
 
 static THREAD_LOCAL bool can_reroute = false;
+static THREAD_LOCAL obs_data_t *publish_reroute_settings;
 
 /* On an output reconnect the encoder is re-initialized, but its media can
  * still reference a mix that is no longer in the active list (for example an
@@ -657,7 +691,84 @@ static void maybe_restore_encoder_video(struct obs_encoder *encoder)
 		encoder_set_video(encoder, fallback);
 }
 
-static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder)
+static void maybe_clear_encoder_core_video_mix(obs_encoder_t *encoder);
+
+static void create_publish_encoder(obs_encoder_t *encoder, const char *output_name, size_t slot)
+{
+	const char *codec = encoder->orig_info.codec;
+	const char *configured = encoder->orig_info.id;
+	const char *candidates[3] = {configured};
+	if (strcmp(codec, "h264") == 0) {
+		candidates[0] = "obs_nvenc_h264_tex";
+		candidates[1] = "obs_qsv11_v2";
+		candidates[2] = "obs_x264";
+	} else if (strcmp(codec, "hevc") == 0) {
+		candidates[0] = "obs_nvenc_hevc_tex";
+		candidates[1] = "obs_qsv11_hevc";
+	} else if (strcmp(codec, "av1") == 0) {
+		candidates[0] = "obs_nvenc_av1_tex";
+		candidates[1] = "obs_qsv11_av1";
+	}
+	/* Preserve the configured variant within its vendor's priority tier. */
+	if (candidates[1] && strstr(configured, "nvenc"))
+		candidates[0] = configured;
+	else if (candidates[1] && strstr(configured, "qsv"))
+		candidates[1] = configured;
+
+	for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]) && candidates[i]; i++) {
+		const char *id = candidates[i];
+		const struct obs_encoder_info *backend = find_encoder(id);
+		if (!backend || !backend->create || backend->type != OBS_ENCODER_VIDEO ||
+		    strcmp(backend->codec, codec) != 0) {
+			blog(LOG_INFO, "[publish-encoder] output=%s layer=%zu skip=%s (unavailable for %s)",
+			     output_name, slot, id, codec);
+			continue;
+		}
+
+		const bool mapped = strcmp(id, configured) != 0;
+		obs_data_t *settings = mapped ? publish_backend_settings(backend, encoder->context.settings)
+					      : encoder->context.settings;
+		const struct video_output_info *video = video_output_get_info(obs_encoder_video(encoder));
+		blog(LOG_INFO,
+		     "[publish-encoder] output=%s layer=%zu try=%s configured=%s codec=%s %ux%u fps=%u/%u "
+		     "rate_control=%s bitrate=%lldkbps max_bitrate=%lldkbps keyint_sec=%lld bf=%lld "
+		     "bframes=%lld repeat_headers=%d preset=%s target_usage=%s profile=%s",
+		     output_name, slot, id, configured, codec, obs_encoder_get_width(encoder),
+		     obs_encoder_get_height(encoder), video->fps_num, video->fps_den,
+		     obs_data_get_string(settings, "rate_control"), obs_data_get_int(settings, "bitrate"),
+		     obs_data_get_int(settings, "max_bitrate"), obs_data_get_int(settings, "keyint_sec"),
+		     obs_data_get_int(settings, "bf"), obs_data_get_int(settings, "bframes"),
+		     obs_data_get_bool(settings, "repeat_headers"), obs_data_get_string(settings, "preset"),
+		     obs_data_get_string(settings, "target_usage"), obs_data_get_string(settings, "profile"));
+
+		obs_encoder_set_last_error(encoder, NULL);
+		encoder->info = *backend;
+		can_reroute = true;
+		/* Nested OBS texture-to-system-memory reroutes must use these same settings. */
+		publish_reroute_settings = settings;
+		encoder->context.data = backend->create(settings, encoder);
+		publish_reroute_settings = NULL;
+		can_reroute = false;
+		if (mapped)
+			obs_data_release(settings);
+
+		if (encoder->context.data) {
+			encoder->map_publish_backend_settings = mapped;
+			obs_encoder_set_last_error(encoder, NULL);
+			blog(LOG_INFO, "[publish-encoder] output=%s layer=%zu selected=%s (tried %s)", output_name,
+			     slot, encoder->info.id, id);
+			return;
+		}
+		const char *error = obs_encoder_get_last_error(encoder);
+		blog(LOG_WARNING, "[publish-encoder] output=%s layer=%zu failed=%s: %s", output_name, slot,
+		     id, error && *error ? error : "encoder initialization failed");
+	}
+	encoder->info = encoder->orig_info;
+	if (!obs_encoder_get_last_error(encoder))
+		obs_encoder_set_last_error(encoder, "No compatible video encoder could be initialized");
+}
+
+static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder, const char *output_name, size_t slot)
 {
 	if (!encoder->media) {
 		blog(LOG_ERROR, "obs_encoder_initialize_internal: encoder '%s' has no media set",
@@ -673,17 +784,23 @@ static inline bool obs_encoder_initialize_internal(obs_encoder_t *encoder)
 		return true;
 
 	obs_encoder_shutdown(encoder);
+	encoder->map_publish_backend_settings = false;
 
 	maybe_set_up_gpu_rescale(encoder);
 
-	if (encoder->orig_info.create) {
+	if (output_name && encoder->orig_info.codec) {
+		create_publish_encoder(encoder, output_name, slot);
+	} else if (encoder->orig_info.create) {
 		can_reroute = true;
 		encoder->info = encoder->orig_info;
 		encoder->context.data = encoder->orig_info.create(encoder->context.settings, encoder);
 		can_reroute = false;
 	}
-	if (!encoder->context.data)
+	if (!encoder->context.data) {
+		if (output_name)
+			maybe_clear_encoder_core_video_mix(encoder);
 		return false;
+	}
 
 	if (encoder->orig_info.type == OBS_ENCODER_AUDIO)
 		intitialize_audio_encoder(encoder);
@@ -707,7 +824,9 @@ void *obs_encoder_create_rerouted(obs_encoder_t *encoder, const char *reroute_id
 			return NULL;
 		}
 		encoder->info = *ei;
-		return encoder->info.create(encoder->context.settings, encoder);
+		return encoder->info.create(publish_reroute_settings ? publish_reroute_settings
+								   : encoder->context.settings,
+					    encoder);
 	}
 
 	return NULL;
@@ -721,9 +840,23 @@ bool obs_encoder_initialize(obs_encoder_t *encoder)
 		return false;
 
 	pthread_mutex_lock(&encoder->init_mutex);
-	success = obs_encoder_initialize_internal(encoder);
+	success = obs_encoder_initialize_internal(encoder, NULL, 0);
 	pthread_mutex_unlock(&encoder->init_mutex);
 
+	return success;
+}
+
+bool obs_encoder_initialize_for_output(obs_encoder_t *encoder, const char *output_name, size_t slot,
+				       bool *initialized_here)
+{
+	pthread_mutex_lock(&encoder->init_mutex);
+	const bool was_initialized = encoder_active(encoder) || encoder->initialized;
+	const bool success = obs_encoder_initialize_internal(encoder, output_name, slot);
+	if (was_initialized && success)
+		blog(LOG_INFO, "[publish-encoder] output=%s layer=%zu reusing=%s", output_name, slot,
+		     encoder->info.id);
+	*initialized_here = success && !was_initialized;
+	pthread_mutex_unlock(&encoder->init_mutex);
 	return success;
 }
 
@@ -1456,7 +1589,7 @@ bool do_encode(struct obs_encoder *encoder, struct encoder_frame *frame, const u
 
 	if (encoder->reconfigure_requested) {
 		encoder->reconfigure_requested = false;
-		encoder->info.update(encoder->context.data, encoder->context.settings);
+		obs_encoder_apply_backend_update(encoder);
 	}
 
 	pkt.timebase_num = encoder->timebase_num * encoder->frame_rate_divisor;
