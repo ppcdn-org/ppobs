@@ -3832,7 +3832,6 @@ void OBSBasicSettings::SaveOutputSettings()
 
 	WriteJsonData(streamEncoderProps, EncoderJsonFileName("streamEncoder", QT_TO_UTF8(curAdvStreamEncoder)).c_str());
 	WriteJsonData(recordEncoderProps, EncoderJsonFileName("recordEncoder", QT_TO_UTF8(curAdvRecordEncoder)).c_str());
-	main->ResetOutputs();
 }
 
 void OBSBasicSettings::SaveAudioSettings()
@@ -3990,8 +3989,7 @@ void OBSBasicSettings::SaveSettings()
 {
 	if (generalChanged)
 		SaveGeneralSettings();
-	if (stream1Changed)
-		SaveStream1Settings();
+	const bool streamOutputsChanged = stream1Changed && SaveStream1Settings();
 	if (outputsChanged)
 		SaveOutputSettings();
 	if (audioChanged)
@@ -4008,8 +4006,12 @@ void OBSBasicSettings::SaveSettings()
 		SaveAppearanceSettings();
 	if (scheduleChanged)
 		SaveScheduleSettings();
-	if (videoChanged || advancedChanged) {
-		main->ResetVideo();
+	const bool videoReset = (videoChanged || advancedChanged) && main->ResetVideo() == OBS_VIDEO_SUCCESS;
+	// Build both codec ladders only after the final output size is saved and
+	// the new video mix is ready. Otherwise the sublayers use the old size.
+	if (streamOutputsChanged || outputsChanged || videoReset)
+		main->ResetOutputs();
+	if (videoReset) {
 
 		// WHIP Simulcast layer rows that are still following the main
 		// output prefill their width/height/bitrate from the main

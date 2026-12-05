@@ -157,6 +157,26 @@ public:
 		return "WHIPSimulcastLayer" + std::to_string(slot) + "HevcBitrateKbps";
 	}
 
+	static inline std::string LayerBitrateExplicitKey(int slot)
+	{
+		return "WHIPSimulcastLayer" + std::to_string(slot) + "HevcBitrateExplicit";
+	}
+
+	static bool LayerBitrateOverride(config_t *config, int slot, int &bitrate)
+	{
+		int value;
+		if (!WHIPHevcBitrateOverride(config, LayerBitrateAutoKey(slot).c_str(), LayerBitrateKey(slot).c_str(),
+					     value))
+			return false;
+		// Older settings saved the small-tier clamp as a manual value. An
+		// unmarked 186 cannot be distinguished from that generated value.
+		if (value == ppobs_push_limits::kSmallSpecBitrateKbps &&
+		    !config_get_bool(config, "Stream1", LayerBitrateExplicitKey(slot).c_str()))
+			return false;
+		bitrate = value;
+		return true;
+	}
+
 	static int MainBitrate(int h264Bitrate, config_t *config)
 	{
 		int bitrate = WHIPHevcAutoBitrate(h264Bitrate);
@@ -164,12 +184,12 @@ public:
 		return bitrate;
 	}
 
-	static int LayerBitrate(int h264LayerBitrate, int slot, config_t *config)
+	static int LayerBitrate(int h264LayerBitrate, int slot, config_t *config, uint32_t width, uint32_t height)
 	{
+		if (ppobs_push_limits::IsSmallSpec(width, height))
+			return ppobs_push_limits::kSmallSpecBitrateKbps;
 		int bitrate = WHIPHevcAutoBitrate(h264LayerBitrate);
-		const std::string autoKey = LayerBitrateAutoKey(slot);
-		const std::string valueKey = LayerBitrateKey(slot);
-		WHIPHevcBitrateOverride(config, autoKey.c_str(), valueKey.c_str(), bitrate);
+		LayerBitrateOverride(config, slot, bitrate);
 		return bitrate;
 	}
 
@@ -295,16 +315,11 @@ public:
 						? custom.bitrateKbps
 						: static_cast<int>(WHIPSimulcastProportionalBitrate(
 							  h264Reference, outputWidth, outputHeight, width, height));
-				const int hevcLayerBitrate = LayerBitrate(h264LayerBitrate, slot, config);
+				const int hevcLayerBitrate =
+					LayerBitrate(h264LayerBitrate, slot, config, width, height);
 
 				if (hevcLayerBitrate > 0)
 					obs_data_set_int(layerSettings, "bitrate", hevcLayerBitrate);
-
-				// ppobs operator rule: small-spec tiers (H264 or HEVC)
-				// publish at 186 kbps.
-				if (ppobs_push_limits::IsSmallSpec(width, height))
-					obs_data_set_int(layerSettings, "bitrate",
-							 ppobs_push_limits::kSmallSpecBitrateKbps);
 
 				const int64_t layerBitrate = obs_data_get_int(layerSettings, "bitrate");
 				const int64_t mainMaxBitrate = obs_data_get_int(layerSettings, "max_bitrate");
@@ -367,13 +382,11 @@ public:
 					? custom.bitrateKbps
 					: static_cast<int>(WHIPSimulcastProportionalBitrate(
 						  h264Reference, outputWidth, outputHeight, layerWidth, layerHeight));
-			const int hevcLayerBitrate = LayerBitrate(h264LayerBitrate, slot, config);
+			const int hevcLayerBitrate =
+				LayerBitrate(h264LayerBitrate, slot, config, layerWidth, layerHeight);
 
 			if (hevcLayerBitrate > 0)
 				obs_data_set_int(layerSettings, "bitrate", hevcLayerBitrate);
-
-			if (ppobs_push_limits::IsSmallSpec(layerWidth, layerHeight))
-				obs_data_set_int(layerSettings, "bitrate", ppobs_push_limits::kSmallSpecBitrateKbps);
 
 			obs_encoder_update(hevcLayerEncoders[idx], layerSettings);
 			ForceEncoderNoBFrames(hevcLayerEncoders[idx]);

@@ -300,6 +300,8 @@ private:
 		QSpinBox *bitrate;
 		QCheckBox *hevcAuto;
 		QSpinBox *hevcBitrate;
+		int bitrateBeforeClamp = 0;
+		int hevcBitrateBeforeClamp = 0;
 	};
 	std::vector<WHIPSimulcastLayerRow> whipSimulcastLayerRows;
 	void RebuildWHIPSimulcastLayerRows();
@@ -310,6 +312,7 @@ private:
 	int WHIPMainStreamBitrate() const;
 	void LoadWHIPHevcBitrateControls();
 	void UpdateWHIPHevcBitrateControls();
+	void UpdateWHIPSimulcastLayerBitrateControls(WHIPSimulcastLayerRow &row);
 	void RefreshWHIPHevcBitrateDefaults();
 
 	void ServiceChanged(bool resetFields = false);
@@ -410,7 +413,7 @@ private:
 	uint32_t mixerRedActive = 0x4c4cff;
 
 	void SaveGeneralSettings();
-	void SaveStream1Settings();
+	bool SaveStream1Settings();
 	void SaveOutputSettings();
 	void SaveAudioSettings();
 	void SaveVideoSettings();
